@@ -24,43 +24,62 @@ import makefun_bot  # noqa: E402
 SOL = makefun_bot.LAMPORTS_PER_SOL
 
 # --- entry sleeves -------------------------------------------------------
-EARLY_MAX_AGE = 90            # slots since create
+# Early lottery: blind tiny probes on fresh coins. Forward-return analysis of
+# the dev window shows this is the most quarter-stable bucket; filtering it
+# by buyer count makes it worse, and the 1% cap keeps size tiny anyway.
+EARLY_MAX_AGE = 25            # slots since create
 EARLY_MIN_RESERVE = 1 * SOL   # round-trip guardrail needs >= 0.01 SOL buys
-EARLY_MAX_RESERVE = 6 * SOL
-EARLY_MIN_BUYERS = 7
-EARLY_SIZE = SOL // 5         # 0.20 SOL, still bounded by the 1% cap
+EARLY_MAX_RESERVE = 3 * SOL
+EARLY_MIN_BUYERS = 0
+EARLY_SIZE = SOL // 100       # 0.01 SOL minimum round trip, cap-bound anyway
 
-CROWD_MIN_AGE = 40
-CROWD_MAX_AGE = 2400
-CROWD_MIN_RESERVE = 10 * SOL
-CROWD_MAX_RESERVE = 72 * SOL
-CROWD_MIN_BUYERS = 16
-CROWD_SIZE = SOL * 3 // 5     # 0.60 SOL target, bounded by the 1% cap
+# Crowd core: broad distinct-buyer base, moderate (not euphoric) buy flow.
+# Chasing flow ratios above ~2:1 was the worst bucket in the dev window.
+CROWD_MIN_AGE = 30
+CROWD_MAX_AGE = 5000
+CROWD_MIN_RESERVE = 8 * SOL
+CROWD_MAX_RESERVE = 55 * SOL
+CROWD_MIN_BUYERS = 999        # crowd core disabled: it bled in every sweep
+CROWD_SIZE = SOL * 2 // 5     # 0.40 SOL target, bounded by the 1% cap
 
-MIN_BUY_FLOW = 0.62           # buys / (buys+sells) by SOL, recent window
+# Late sleeve: near-graduation curves with a real crowd. Upside is capped
+# by graduation, so banks are fast and size is the largest we allow.
+LATE_MIN_RESERVE = 55 * SOL
+LATE_MAX_RESERVE = 82 * SOL
+LATE_MIN_BUYERS = 25
+LATE_SIZE = SOL * 3 // 5
+
+MIN_BUY_FLOW = 0.0            # flow band tested worse than no flow filter
+MAX_BUY_FLOW = 1.0
 FLOW_WINDOW = 300             # slots of flow memory
-MAX_ENTRY_DRAWDOWN = 0.55     # skip coins already far below their peak price
-MIN_PRICE_VS_CREATE = 1.15    # crowd sleeve wants proven lift off create
+MAX_ENTRY_DRAWDOWN = 0.45     # skip coins already far below their peak price
+MIN_PRICE_VS_CREATE = 1.10    # crowd sleeve wants proven lift off create
 
-# --- position management -------------------------------------------------
-STOP_PCT = 0.13               # cut at -13% from average entry price
-TIME_STOP = 420               # slots; dead money leaves
-TIME_STOP_MIN_GAIN = 0.18     # ...unless it is already working
-BANK1_GAIN, BANK1_FRAC = 0.45, 0.40
-BANK2_GAIN, BANK2_FRAC = 1.10, 0.40
-TRAIL_ARM = 0.55              # trailing exit arms after +55% peak
-TRAIL_PCT = 0.26              # sell all 26% below peak once armed
-ADD_GAIN = 0.35               # pyramid only after +35% over entry
-ADD_SIZE = SOL // 2
-MAX_ADDS = 4
-ADD_COOLDOWN = 60
+# --- position management (per sleeve) ------------------------------------
+# stop, time_stop, bank gains, trail arm/pct. Fast harvest beats holding:
+# median forward return is deeply negative at long horizons in every bucket.
+_FAST = dict(stop=0.05, time_stop=150, banks=(0.12, 0.25, 0.50),
+             trail_arm=0.30, trail=0.15)
+EXITS = {"early": _FAST, "crowd": _FAST, "late": _FAST, "filler": _FAST}
+BANK_FRAC = 0.40
+TIME_STOP_MIN_GAIN = 0.15     # time stop spares positions already working
+ADD_GAIN = 0.60               # pyramid only after +60% over entry
+ADD_SIZE = SOL * 3 // 10
+MAX_ADDS = 0                  # pyramid adds hurt in every sweep variant
+ADD_COOLDOWN = 80
+# Staged accumulation: the 1%-of-reserve cap binds every single order, so a
+# meaningful position is built from repeated cap-sized orders over several
+# batches while the signal holds. Targets are total cost per mint.
+ACCUM_TARGET = {"early": 0, "crowd": 0, "late": 3 * SOL, "filler": 0}
+ACCUM_EVERY = 6               # slots between accumulation orders
+ACCUM_MIN_GAIN = -0.02        # only accumulate while price holds entry
 
 # --- capital preservation ------------------------------------------------
-MAX_EXPOSURE = 4 * SOL        # sum of position costs
+MAX_EXPOSURE = 9 * SOL // 2   # sum of position costs
 EQUITY_FLOOR = 9 * SOL + SOL // 5   # stop new entries below 9.2 SOL equity
 GUARDRAIL_MINTS = 26          # distinct round trips to secure (> 20 needed)
 FILLER_SIZE = SOL // 50       # 0.02 SOL minimum-ish round trips
-WINDOW_SLOTS = 54000          # ~6h at 0.4s/slot; pacing only, not a hard fact
+WINDOW_SLOTS = 100000         # ~6h of slots; pacing only, not a hard fact
 
 SLIPPAGE_BPS = 900
 
@@ -83,7 +102,7 @@ class Coin:
 
 class Position:
     __slots__ = ("entry_slot", "peak_price", "banked", "adds", "last_add",
-                 "sleeve")
+                 "sleeve", "first_price", "last_accum")
 
     def __init__(self, slot, price, sleeve):
         self.entry_slot = slot
@@ -92,11 +111,14 @@ class Position:
         self.adds = 0
         self.last_add = slot
         self.sleeve = sleeve
+        self.first_price = price
+        self.last_accum = slot
 
 
 coins = {}
 positions = {}
 traded_mints = set()
+entered_once = set()   # one entry per mint, ever: no revenge re-buys
 first_slot = None
 equity_peak = 10 * SOL
 
@@ -208,28 +230,41 @@ def manage_positions(state, slot, orders):
                            for p in state.pending.values())
         if pending_sell or len(orders) >= 14:
             continue
+        ex = EXITS.get(pos.sleeve, EXITS["crowd"])
         # Hard exits first: stop, trailing, time stop.
-        if gain <= -STOP_PCT:
+        if gain <= -ex["stop"]:
             orders.append(sell_order(mint, hold.token_amount))
             closed.add(mint)
             continue
-        if peak_gain >= TRAIL_ARM and price <= pos.peak_price * (1 - TRAIL_PCT):
+        if peak_gain >= ex["trail_arm"] and price <= pos.peak_price * (1 - ex["trail"]):
             orders.append(sell_order(mint, hold.token_amount))
             closed.add(mint)
             continue
-        if age >= TIME_STOP and gain < TIME_STOP_MIN_GAIN:
+        if age >= ex["time_stop"] and gain < TIME_STOP_MIN_GAIN:
             orders.append(sell_order(mint, hold.token_amount))
             closed.add(mint)
             continue
-        # Staged banks.
-        if pos.banked == 0 and gain >= BANK1_GAIN:
-            orders.append(sell_order(mint, hold.token_amount * BANK1_FRAC))
-            pos.banked = 1
+        # Staged banks: sell a fixed fraction at each gain rung.
+        if pos.banked < len(ex["banks"]) and gain >= ex["banks"][pos.banked]:
+            orders.append(sell_order(mint, hold.token_amount * BANK_FRAC))
+            pos.banked += 1
             continue
-        if pos.banked == 1 and gain >= BANK2_GAIN:
-            orders.append(sell_order(mint, hold.token_amount * BANK2_FRAC))
-            pos.banked = 2
-            continue
+        # Staged accumulation toward a per-mint cost target.
+        target = ACCUM_TARGET.get(pos.sleeve, 0)
+        if (target and hold.cost_lamports < target
+                and slot - pos.last_accum >= ACCUM_EVERY
+                and pos.first_price > 0
+                and price >= pos.first_price * (1 + ACCUM_MIN_GAIN)
+                and coin is not None and not coin.dead
+                and exposure(state) < MAX_EXPOSURE):
+            cap = state.max_buy_lamports(mint)
+            amount = min(cap, target - hold.cost_lamports)
+            if amount >= SOL // 100 and state.free_cash_lamports() > amount + SOL // 10:
+                orders.append({"side": "buy", "mint": mint,
+                               "quote_lamports": int(amount),
+                               "max_slippage_bps": SLIPPAGE_BPS})
+                pos.last_accum = slot
+                continue
         # Pyramid into strength while the crowd is still buying.
         if (pos.adds < MAX_ADDS and gain >= ADD_GAIN
                 and slot - pos.last_add >= ADD_COOLDOWN
@@ -261,14 +296,19 @@ def entry_candidate(state, slot, mint, coin):
         return None
     buyers = recent_buyers(coin, slot)
     flow = buy_flow_ratio(coin, slot)
-    if flow < MIN_BUY_FLOW:
-        return None
     cap = state.max_buy_lamports(mint)
     if (age <= EARLY_MAX_AGE and EARLY_MIN_RESERVE <= reserve <= EARLY_MAX_RESERVE
             and buyers >= EARLY_MIN_BUYERS):
         size = min(cap, EARLY_SIZE)
         if size >= SOL // 100:
-            return (buyers + flow * 10, size, "early")
+            return (10 + buyers, size, "early")
+    if flow < MIN_BUY_FLOW or flow > MAX_BUY_FLOW:
+        return None
+    if (LATE_MIN_RESERVE <= reserve <= LATE_MAX_RESERVE
+            and buyers >= LATE_MIN_BUYERS and age <= CROWD_MAX_AGE):
+        size = min(cap, LATE_SIZE)
+        if size >= SOL // 5:
+            return (100 + buyers, size, "late")
     if (CROWD_MIN_AGE <= age <= CROWD_MAX_AGE
             and CROWD_MIN_RESERVE <= reserve <= CROWD_MAX_RESERVE
             and buyers >= CROWD_MIN_BUYERS
@@ -276,7 +316,7 @@ def entry_candidate(state, slot, mint, coin):
             and price >= coin.create_price * MIN_PRICE_VS_CREATE):
         size = min(cap, CROWD_SIZE)
         if size >= SOL // 10:
-            return (buyers * 2 + flow * 20 + reserve / SOL, size, "crowd")
+            return (50 + buyers + reserve / SOL, size, "crowd")
     return None
 
 
@@ -314,7 +354,7 @@ def on_batch(state, batch):
 
     cands = []
     for mint, coin in coins.items():
-        if mint in state.positions:
+        if mint in state.positions or mint in entered_once:
             continue
         got = entry_candidate(state, slot, mint, coin)
         if got is not None:
@@ -335,6 +375,7 @@ def on_batch(state, batch):
         coin = coins[mint]
         positions[mint] = Position(slot, price_of(state.curves[mint]), sleeve)
         traded_mints.add(mint)
+        entered_once.add(mint)
         free -= size + tx
         open_slots -= 1
 
